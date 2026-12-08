@@ -1,6 +1,6 @@
 # Contributing to TryDesk (RS Mutiara Sukma Edition)
 
-Thank you for contributing to TryDesk! This repository maintains an internal enterprise remote-desktop & fleet-management edition tailored for **IT / SIRS RS Mutiara Sukma**.
+Thank you for contributing to TryDesk! This repository maintains an internal enterprise remote-desktop & fleet-management edition tailored for **IT / SIRS RS Mutiara Sukma**, based on the original **TryDesk** project by **DrWeabo** ([https://trydesk.ai.id/](https://trydesk.ai.id/), © 2026 DrWeabo, open source `AGPL-3.0`, upstream `v1.4.5`).
 
 ## Development Setup
 

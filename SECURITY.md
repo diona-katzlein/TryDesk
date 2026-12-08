@@ -1,5 +1,9 @@
 # Security Policy
 
+> **Upstream & Original Author Attribution**:  
+> TryDesk is originally created and owned by **DrWeabo** ([https://trydesk.ai.id/](https://trydesk.ai.id/)), © 2026 DrWeabo, open source (`AGPL-3.0`), upstream `v1.4.5`.  
+> This repository (`RS Mutiara Sukma Edition`) is an internal IT/SIRS fork compliant with `AGPL-3.0`.
+
 ## Supported Versions
 
 Only the active internal release line (`1.3.8-SIRS-*`) and the latest commit on `rsms-edition` / `main` receive security updates.
