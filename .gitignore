@@ -3,6 +3,8 @@ node_modules/
 
 # Build output (electron-builder)
 dist/
+dist-client/
+dist-server/
 dist-linux/
 dist-mac/
 *.AppImage
@@ -13,6 +15,7 @@ builder-debug.yml
 builder-effective-config.yaml
 
 # Secrets / local env (commit the *.example templates instead)
+DAFTAR_PASSWORD_RSMS.md
 .env
 .env.*
 !.env.example
@@ -47,8 +50,13 @@ rilis/
 # Logs, runtime flags & caches
 *.log
 *.flag
+server/fleet-data.json
+server/fleet-data.json.tmp
+server/server-settings.json
+server/server-settings.json.tmp
 .cache/
 .electron-builder-cache/
+.tools/
 
 # OS / editor noise
 .DS_Store
