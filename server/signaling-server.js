@@ -3,6 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
+const { resolveTurnServers, isAllowedOrigin, handleVersionHttp, handleWebConsoleHttp, createFleetManager } = require("./fleet-manager");
 
 const PORT = Number(process.env.PORT) || 9100;
 const TURN_SECRET = process.env.TURN_SECRET || "";
@@ -18,26 +19,37 @@ const OWNERS_CAP = 100000;   // bound the reserved-ID map so churn can't exhaust
 //   connPerIp          connections open at once from one IP
 //   incomingPerMin     prompts one PC may get per minute, from everyone together
 //   incomingPerIpPerMin  prompts one PC may get per minute from one IP
-const LIMIT_DEFAULTS = Object.freeze({ msgPerSec: 100, connReqPer10s: 5, connReqPerIp10s: 20, connPerIp: 30, incomingPerMin: 30, incomingPerIpPerMin: 6 });
-const LIMIT_RANGE = { msgPerSec: [20, 1000], connReqPer10s: [1, 50], connReqPerIp10s: [2, 200], connPerIp: [2, 500], incomingPerMin: [2, 300], incomingPerIpPerMin: [1, 60] };
+const LIMIT_DEFAULTS = Object.freeze({
+  msgPerSec: 120,
+  connReqPer10s: 10,
+  connReqPerIp10s: Number(process.env.CONN_REQ_PER_IP_10S) || 120,
+  connPerIp: Number(process.env.CONN_PER_IP) || 1000, // Supports hundreds of RS PCs behind a single hospital NAT IP
+  incomingPerMin: 30,
+  incomingPerIpPerMin: 12,
+});
+const LIMIT_RANGE = { msgPerSec: [20, 1000], connReqPer10s: [1, 50], connReqPerIp10s: [2, 1000], connPerIp: [2, 5000], incomingPerMin: [2, 300], incomingPerIpPerMin: [1, 120] };
 const limits = { ...LIMIT_DEFAULTS };
 // Oldest app version allowed to connect ("" = no check; self-hosted servers leave it unset). Apps from 1.2.8 also read
 // "minimum" from the website's version.json and stop themselves; this reaches the older ones, which never do: they get
 // told to update (a server "error" shows as a toast in every version) and their requests are refused.
 const MIN_CLIENT_VERSION = /^\d+\.\d+\.\d+$/.test(process.env.MIN_CLIENT_VERSION || "") ? process.env.MIN_CLIENT_VERSION : "";
 let minClientVersion = MIN_CLIENT_VERSION;   // the env value, unless an extension changes it (see "Extensions" below)
-const UPDATE_URL_TEXT = "trydesk.ai.id/downloads";
+const UPDATE_URL_TEXT = process.env.UPDATE_URL_TEXT || "server internal IT/SIRS RS Mutiara Sukma";
+function parseVerTuple(v) {
+  const m = String(v || "").match(/^(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z0-9]+-(\d+))?/);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4] || 0)] : [0, 0, 0, 0];
+}
 function verLess(a, b) {
-  const x = a.split(".").map(Number), y = b.split(".").map(Number);
-  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0);
+  const x = parseVerTuple(a), y = parseVerTuple(b);
+  for (let i = 0; i < 4; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0);
   return false;
 }
 // The version a client is running: what it reports at sign-in (1.2.0+), else "TryDesk/x.y.z" in the desktop app's
 // User-Agent. "" = can't tell (a very old phone app, a script): never blocked on a guess.
 function clientVersion(ws, msg) {
   const said = msg.app && typeof msg.app === "object" && typeof msg.app.v === "string" ? msg.app.v : "";
-  if (/^\d+\.\d+\.\d+$/.test(said)) return said;
-  const m = String(ws.ua || "").match(/TryDesk\/(\d+\.\d+\.\d+)/i);
+  if (/^\d+\.\d+\.\d+(-[A-Za-z0-9._-]+)?$/.test(said)) return said;
+  const m = String(ws.ua || "").match(/TryDesk\/(\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)/i);
   return m ? m[1] : "";
 }
 const tooOld = (ws) => !!(minClientVersion && ws && ws.ver && verLess(ws.ver, minClientVersion));
@@ -86,19 +98,10 @@ function saveOwners() {
   }, 1000);
 }
 
-// coturn "use-auth-secret" (TURN REST API): short-lived credentials, the secret never leaves the server
-function turnServers(id) {
-  if (!TURN_SECRET || !TURN_HOST) return [];
-  // A random tag, not the TryDesk ID: the TURN username travels in the clear, so a sniffer must not learn which ID sits
-  // behind an address. (id is kept in the signature so the function stays the same for callers.)
+// Cloudflare Realtime TURN (if CF_TURN_KEY_ID + CF_TURN_API_TOKEN are set) with fallback to coturn "use-auth-secret"
+async function turnServers(id) {
   void id;
-  const username = `${Math.floor(Date.now() / 1000) + TURN_TTL}:${crypto.randomBytes(6).toString("hex")}`;
-  const credential = crypto.createHmac("sha1", TURN_SECRET).update(username).digest("base64");
-  return [{
-    urls: [`turn:${TURN_HOST}:${TURN_PORT}?transport=udp`, `turn:${TURN_HOST}:${TURN_PORT}?transport=tcp`],
-    username,
-    credential,
-  }];
+  return resolveTurnServers({ turnSecret: TURN_SECRET, turnHost: TURN_HOST, turnPort: TURN_PORT, turnTtl: TURN_TTL });
 }
 
 function newId() {
@@ -128,8 +131,8 @@ function addPair(a, b) {
 function removePair(a, b) {
   const sa = pairs.get(a); if (sa) { sa.delete(b); if (!sa.size) pairs.delete(a); }
   const sb = pairs.get(b); if (sb) { sb.delete(a); if (!sb.size) pairs.delete(b); }
-  if (hosting.get(a) === b) { hosting.delete(a); note("session-end", { host: a, viewer: b }); }
-  if (hosting.get(b) === a) { hosting.delete(b); note("session-end", { host: b, viewer: a }); }
+  if (hosting.get(a) === b) { hosting.delete(a); note("session-end", { host: a, viewer: b }); fleetMgr.onSessionStateChanged(a); }
+  if (hosting.get(b) === a) { hosting.delete(b); note("session-end", { host: b, viewer: a }); fleetMgr.onSessionStateChanged(b); }
 }
 // A target is busy only while it is being CONTROLLED by someone still around. A PC that is itself controlling
 // other PCs (a technician's machine) can still be asked — the client accepts hosting next to its viewer tabs.
@@ -221,7 +224,9 @@ function refuseBlocked(ws) {
   setTimeout(() => { try { ws.close(4003, "blocked"); } catch {} }, 200);
 }
 
-function register(ws, msg) {
+async function register(ws, msg) {
+  if (ws.clientId || ws._registering) return;
+  ws._registering = true;
   let id = typeof msg.id === "string" ? msg.id : null;
   const token = typeof msg.token === "string" && msg.token.length >= 16 ? msg.token : null;
   // known = this device already owns its ID (false = signing in would hand out a new one)
@@ -235,10 +240,6 @@ function register(ws, msg) {
   const ownedByOther = valid && owners.has(id) && !ownerMatches(id, token);
   if (!valid || ownedByOther) id = newId();
   else if (online.has(id) && online.get(id) !== ws) {
-    // The SAME device re-registering (same ID + owner token) while its previous socket still looks online:
-    // after sleep / a Wi-Fi switch the old half-open socket lingers until the ping sweep notices (25-50s).
-    // Handing out a fresh ID here changed the user's ID for good — take the ID over instead. The old socket's
-    // close handler ignores it because `online` no longer points at it, so live pairings are kept.
     const old = online.get(id);
     if (ownerMatches(id, token)) { try { old.terminate(); } catch {} }
     else id = newId();
@@ -253,25 +254,22 @@ function register(ws, msg) {
   online.set(id, ws);
   ws.clientId = id;
   ws.since = Date.now();
+  ws.ver = clientVersion(ws, msg);
+  const lang = msg.app && typeof msg.app === "object" ? msg.app.lang : "";
+  ws.lang = lang === "id" || lang === "en" ? lang : "";
   if (ext) ext.onRegister(ws, msg);
-  // Back within the grace period: its pairings are still in place.
   if (away.has(id)) { clearTimeout(away.get(id)); away.delete(id); }
-  // Clients from 1.2.1 say which sessions they still have. A pairing the client no longer knows about was left by a
-  // previous process (Run as administrator, a crash, quit and reopen): drop it, or it stays "controlling" for good.
-  // Older clients send no list and keep the old behaviour.
   if (Array.isArray(msg.live)) {
     const live = new Set(msg.live.filter((p) => typeof p === "string").slice(0, 32));
     for (const peer of peersOf(id)) {
       if (!live.has(peer)) { removePair(id, peer); sendTo(peer, { type: "peer-disconnected", fromId: id }); }
     }
   }
-  // sdpMac is no longer announced (3 Nov 2026): 1.3.3 viewers demanded a signed answer once it was, and 1.3.3 hosts
-  // never sign one, so every 1.3.3 password session hung. While it is absent 1.3.3 takes an unsigned answer; 1.3.4+
-  // ignores the flag (its hosts always require the signature once the password is proven). "mac" is still relayed.
-  send(ws, { type: "registered", clientId: id, token: finalToken, iceServers: turnServers(id) });
-  ws.ver = clientVersion(ws, msg);
-  const lang = msg.app && typeof msg.app === "object" ? msg.app.lang : "";
-  ws.lang = lang === "id" || lang === "en" ? lang : "";
+  fleetMgr.onClientOnline(id, ws, msg);
+  const iceServers = await turnServers(id);
+  ws._registering = false;
+  if (online.get(id) !== ws) return;
+  send(ws, { type: "registered", clientId: id, token: finalToken, iceServers });
   if (tooOld(ws)) send(ws, { type: "error", code: "too-old", targetId: "update", message: say(ws,
     `TryDesk ${ws.ver} sudah terlalu lama dan tidak bisa terhubung lagi. Perbarui ke versi terbaru di ${UPDATE_URL_TEXT}`,
     `TryDesk ${ws.ver} is too old and can no longer connect. Update to the latest version at ${UPDATE_URL_TEXT}`) });
@@ -280,7 +278,7 @@ function register(ws, msg) {
 
 function handle(ws, msg) {
   if (msg.type === "register") {
-    if (!ws.clientId) register(ws, msg);
+    if (!ws.clientId && !ws._registering) register(ws, msg).catch((e) => console.error("register failed:", e && e.message));
     return;
   }
   const me = ws.clientId;
@@ -292,11 +290,27 @@ function handle(ws, msg) {
       break;
     case "connect-request": {
       // Errors name the request's target so a client with several tabs closes the right one.
-      const target = typeof msg.targetId === "string" ? msg.targetId.slice(0, 16) : "";
+      const rawTarget = typeof msg.targetId === "string" ? msg.targetId.slice(0, 24).trim() : "";
+      let target = rawTarget;
+      const cleanPref = rawTarget.replace(/^(SIRS|RSMS|TD)[-\s]*/i, "");
+      const digitsOnly = cleanPref.replace(/\D/g, "");
+      if (/^(SIRS|RSMS|TD)[-\s]/i.test(rawTarget) || /^\d{7,9}$/.test(digitsOnly)) {
+        if (digitsOnly.length === 9) {
+          target = `${digitsOnly.slice(0, 3)} ${digitsOnly.slice(3, 6)} ${digitsOnly.slice(6, 9)}`;
+        } else if (digitsOnly.length === 7) {
+          const pref7 = `${digitsOnly.slice(0, 3)} ${digitsOnly.slice(3, 6)} ${digitsOnly.slice(6, 7)}`;
+          for (const k of online.keys()) {
+            if (k.startsWith(pref7)) { target = k; break; }
+          }
+        }
+        if (target !== rawTarget && /^\d{3} \d{3} \d{3}$/.test(target)) {
+          send(ws, { type: "id-resolved", queryId: rawTarget, targetId: target });
+        }
+      }
       // Something that can never be an ID (the Android app's "td-probe" socket check) is answered at once and costs
       // no budget: it reaches nobody, and counting it used to eat the phone's own connect budget.
       if (!/^\d{3} \d{3} \d{3}$/.test(target)) {
-        send(ws, { type: "error", code: "offline", targetId: target, message: "ID tidak ditemukan atau sedang offline" });
+        send(ws, { type: "error", code: "offline", targetId: rawTarget, message: "ID tidak ditemukan atau sedang offline" });
         return;
       }
       if (!connReqOk(ws)) {
@@ -352,12 +366,22 @@ function handle(ws, msg) {
       }
       addPending(me, target);
       note("request", { from: me, to: target });
-      sendTo(target, {
-        type: "incoming-connection",
-        fromId: me,
-        // Only ever a string: String() on a crafted object ({"toString":1}) throws and used to crash the server.
-        fromName: (typeof msg.fromName === "string" && msg.fromName.slice(0, 64)) || "TryDesk User",
-        // No password here — access-password auth is a server-blind challenge/response (see below).
+      turnServers(me).then((freshIce) => {
+        if (freshIce && freshIce.length) {
+          send(ws, { type: "fleet-ice-refresh", iceServers: freshIce });
+          sendTo(target, { type: "fleet-ice-refresh", iceServers: freshIce });
+        }
+        sendTo(target, {
+          type: "incoming-connection",
+          fromId: me,
+          fromName: (typeof msg.fromName === "string" && msg.fromName.slice(0, 64)) || "TryDesk User",
+        });
+      }).catch(() => {
+        sendTo(target, {
+          type: "incoming-connection",
+          fromId: me,
+          fromName: (typeof msg.fromName === "string" && msg.fromName.slice(0, 64)) || "TryDesk User",
+        });
       });
       break;
     }
@@ -382,6 +406,7 @@ function handle(ws, msg) {
       addPair(me, requester);
       hosting.set(me, requester);         // me (the accepting side) is now being controlled by requester
       note("accepted", { host: me, viewer: requester });
+      fleetMgr.onSessionStateChanged(me);
       sendTo(requester, { type: "connection-accepted", fromId: me });
       break;
     }
@@ -423,12 +448,43 @@ function handle(ws, msg) {
       if (!peer || !pairs.get(me) || !pairs.get(me).has(peer)) return;
       // mac (1.3.3+): the sender's signature over its offer/answer under the password key; relayed, never checked here.
       sendTo(peer, { type: msg.type, fromId: me, offer: msg.offer, answer: msg.answer, candidate: msg.candidate, ...(typeof msg.mac === "string" ? { mac: msg.mac.slice(0, 128) } : {}) });
+      // Same-PC & Multi-VPN LAN mDNS Fallback: browsers mask host candidates as <uuid>.local, which Windows VPN
+      // adapters (Tailscale / WireGuard / SIMRS) frequently block on UDP 5353. Synthesize direct IP host candidates
+      // when both peers are on the same machine or private LAN so WebRTC connects immediately without mDNS.
+      if (msg.type === "ice-candidate" && msg.candidate && typeof msg.candidate.candidate === "string") {
+        const candStr = msg.candidate.candidate;
+        const m = candStr.match(/^(\S+\s+\d+\s+udp\s+\d+\s+)([0-9a-f-]{8,}\.local)(\s+\d+\s+typ\s+host\b.*)$/i);
+        const peerWs = online.get(peer);
+        if (m && peerWs) {
+          const extraIps = new Set();
+          if (ws.ip === peerWs.ip || (PRIVATE_PEER.test(ws.ip || "") && PRIVATE_PEER.test(peerWs.ip || ""))) {
+            if (ws.ip === peerWs.ip || ws.ip === "127.0.0.1" || ws.ip === "::1") extraIps.add("127.0.0.1");
+            if (/^\d+\.\d+\.\d+\.\d+$/.test(ws.ip || "") && ws.ip !== "127.0.0.1") extraIps.add(ws.ip);
+            for (const lip of fleetMgr.getDeviceLanIps(me)) {
+              if (/^\d+\.\d+\.\d+\.\d+$/.test(lip)) extraIps.add(lip);
+            }
+          }
+          for (const ipAddr of extraIps) {
+            send(peerWs, {
+              type: "ice-candidate",
+              fromId: me,
+              candidate: {
+                ...msg.candidate,
+                candidate: `${m[1]}${ipAddr}${m[3]}`,
+              },
+            });
+          }
+        }
+      }
       break;
     }
     case "disconnect":
       // Scoped to one peer when given (multi-session); legacy clients drop everything.
       if (msg.targetId) unpairPeer(me, msg.targetId, msg.bye ? { reason: typeof msg.reason === "string" ? msg.reason.slice(0, 120) : "" } : null);
       else unpairAll(me);
+      break;
+    default:
+      fleetMgr.handleMessage(ws, msg);
       break;
   }
 }
@@ -486,27 +542,39 @@ catch (e) {
 }
 function note(type, info) { if (ext) ext.onEvent(type, info); }
 
-// The public page only says the server is up: how many devices are online — let alone which — is nobody's business.
+const fleetMgr = createFleetManager({ online, hosting, owners, send, sendTo, addPending, isHostingBusy, unpairPeer, peersOf, removePair });
+
+// Serves /health, /update/version.json, /downloads/*, and the Web Fleet Console (/ and /admin).
 const server = http.createServer((req, res) => {
   const noStore = { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer" };
-  // A path such as "//" makes new URL() throw, and a throw here used to end the whole process.
   let url;
   try { url = new URL(req.url || "/", "http://x"); } catch { res.writeHead(400, noStore); return res.end(); }
+  if (url.pathname === "/health") {
+    res.writeHead(200, noStore);
+    return res.end("TryDesk RS Mutiara Sukma signaling & fleet server OK\n");
+  }
+  if (handleVersionHttp(req, res, url)) return;
+  if (handleWebConsoleHttp(req, res, url)) return;
   if (ext && ext.handleHttp(req, res, url, noStore)) return;
   res.writeHead(200, noStore);
-  res.end("TryDesk signaling server OK\n");
+  res.end("TryDesk RS Mutiara Sukma signaling & fleet server OK\n");
 });
 
-// Reject cross-site WebSocket hijacking: the desktop app connects with no browser Origin (or a
-// file:// / null origin); a page in someone's browser would send an http(s) Origin — refuse those.
-// The Android app (Capacitor) serves its bundle from https://app.trydesk.ai.id inside the WebView; that
-// host is ours and never serves a real site, so no third-party page can carry this origin.
-const APP_ORIGINS = new Set(["https://app.trydesk.ai.id"]);
+const APP_ORIGINS = new Set([
+  "https://trydesk.sianas.id",
+  "https://app.rsmutiarasukma.ntbprov.go.id",
+  "https://desk.rsmutiarasukma.ntbprov.go.id",
+  ...(process.env.APP_ORIGIN ? [process.env.APP_ORIGIN] : []),
+]);
 const wss = new WebSocketServer({
   server,
   maxPayload: 64 * 1024,
   verifyClient: ({ origin, req }) => {
-    const ok = !origin || origin === "null" || /^(file|app):\/\//i.test(origin) || APP_ORIGINS.has(origin);
+    let sameHost = false;
+    if (origin && req && req.headers && req.headers.host) {
+      try { sameHost = new URL(origin).host.toLowerCase() === String(req.headers.host).toLowerCase(); } catch {}
+    }
+    const ok = !origin || origin === "null" || /^(file|app):\/\//i.test(origin) || sameHost || APP_ORIGINS.has(origin) || isAllowedOrigin(origin);
     if (!ok) note("bad-origin", { origin, req });
     return ok;
   },
@@ -514,14 +582,13 @@ const wss = new WebSocketServer({
 
 const ipCounts = new Map();
 
-// The client's address. X-Forwarded-For is only believed when the connection itself comes from a local or private
-// address (a reverse proxy such as the official Caddy). A server exposed directly would otherwise let any client
-// pick its own "IP" and get around the per-IP connection limit.
+// The client's address. Respects CF-Connecting-IP (Cloudflare Tunnel) and X-Forwarded-For when arriving via local/private proxy.
 const PRIVATE_PEER = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|f[cd][0-9a-f]{2}:)/i;
 function clientIp(req) {
   const peer = String((req.socket && req.socket.remoteAddress) || "").replace(/^::ffff:/, "");
+  const cfIp = String(req.headers["cf-connecting-ip"] || "").trim();
   const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
-  return (PRIVATE_PEER.test(peer) && fwd) || peer;
+  return (PRIVATE_PEER.test(peer) && (cfIp || fwd)) || peer;
 }
 
 wss.on("connection", (ws, req) => {
@@ -561,7 +628,7 @@ wss.on("connection", (ws, req) => {
     const n = (ipCounts.get(ip) || 1) - 1;
     if (n <= 0) ipCounts.delete(ip); else ipCounts.set(ip, n);
     const id = ws.clientId;
-    if (!id || online.get(id) !== ws) return;
+    if (!id || online.get(id) !== ws) { fleetMgr.onClientClose(ws, false); return; }
     // Its own outgoing requests end now. Live PAIRINGS are kept for a short grace period: a Wi-Fi switch or
     // sleep drops only this socket while the peer-to-peer session goes on, and the client re-registers within
     // seconds — dropping the pairing made later renegotiation (codec change) and "disconnect" relays vanish.
@@ -579,6 +646,7 @@ wss.on("connection", (ws, req) => {
       }
     }
     online.delete(id);
+    fleetMgr.onClientClose(ws);
     note("offline", { id, ws });
     console.log(`[-] ${id} (${online.size} online)`);
   });
@@ -597,5 +665,16 @@ setInterval(() => {
 // Last line of defence: a bug that slips past the guards above is logged instead of taking every session down.
 process.on("uncaughtException", (e) => console.error("uncaught:", e && e.stack || e));
 
-server.listen(PORT, () => console.log(`TryDesk signaling server on port ${PORT}` +
+const HOST = process.env.HOST || "0.0.0.0";
+server.listen(PORT, HOST, () => console.log(`TryDesk signaling server on ${HOST}:${PORT}` +
   (minClientVersion ? `, oldest app allowed ${minClientVersion}` : process.env.MIN_CLIENT_VERSION ? `, MIN_CLIENT_VERSION "${process.env.MIN_CLIENT_VERSION}" ignored (use x.y.z)` : "")));
+
+// Graceful shutdown for PM2 / systemd
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => {
+    console.log(`[server] Menerima sinyal ${sig}, menutup layanan dengan aman...`);
+    try { wss.close(); } catch {}
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2500).unref();
+  });
+}

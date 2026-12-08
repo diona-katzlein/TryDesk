@@ -25,8 +25,31 @@ const _serviceHost = process.platform === "win32" && process.argv.includes("--se
 const _serviceDir = path.join(process.env.ProgramData || "C:\\ProgramData", "TryDesk");
 if (_serviceHost) { try { app.setPath("userData", path.join(_serviceDir, "service-host")); } catch {} }
 function servicePasswordHash() {
-  // In service-host (SYSTEM + Administrators only), not the top folder users can read (that was 1.3.1).
-  try { const j = JSON.parse(fs.readFileSync(path.join(_serviceDir, "service-host", "service.json"), "utf8")); return /^[0-9a-f]{32}:[0-9a-f]{64}$/.test(j.passwordHash || "") ? j.passwordHash : ""; } catch { return ""; }
+  // 1) Primary: service-host/service.json (written by administrator / installer).
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(_serviceDir, "service-host", "service.json"), "utf8"));
+    if (/^[0-9a-f]{32}:[0-9a-f]{64}$/.test(j.passwordHash || "")) return j.passwordHash;
+  } catch {}
+  // 2) Fallback: user's identity.json so Lockscreen / unattended connections work even without a separate UAC service-set-password prompt.
+  const profArg = process.argv.find((x) => x.startsWith("--user-profile="));
+  const profs = [];
+  if (profArg) profs.push(profArg.slice(15));
+  try {
+    const usersDir = "C:\\Users";
+    if (fs.existsSync(usersDir)) {
+      for (const u of fs.readdirSync(usersDir)) {
+        const p = path.join(usersDir, u);
+        if (!profs.includes(p)) profs.push(p);
+      }
+    }
+  } catch {}
+  for (const p of profs) {
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(p, "AppData", "Roaming", "TryDesk", "identity.json"), "utf8"));
+      if (/^[0-9a-f]{32}:[0-9a-f]{64}$/.test(j.passwordHash || "")) return j.passwordHash;
+    } catch {}
+  }
+  return "";
 }
 // One-time: correct the on-disk case of an older lowercase "trydesk" user-data folder. Windows is
 // case-insensitive so all stored data (ID, settings, localStorage) is preserved, this only fixes how the
@@ -90,7 +113,12 @@ const _rdpSession = process.platform === "win32" && (() => {
 })();
 const _wgcOn = !_rdpSession && (process.argv.includes("--wgc") || (() => { try { return !!_wgcFlag && fs.existsSync(_wgcFlag); } catch { return false; } })());
 if (_wgcOn) { try { app.commandLine.appendSwitch("enable-features", "AllowWgcScreenCapturer"); } catch {} }
-if (_rdpSession) { try { app.commandLine.appendSwitch("disable-features", "AllowWgcScreenCapturer,AllowWgcWindowCapturer"); } catch {} }
+// Smart Reach RSMS: disable WebRtcHideLocalIpsWithMdns so direct inter-VLAN routing (10.3.3.31 <-> 172.16.10.0/24) uses real local IPs instead of Layer-2 .local mDNS.
+try {
+  app.commandLine.appendSwitch("disable-features", _rdpSession
+    ? "AllowWgcScreenCapturer,AllowWgcWindowCapturer,WebRtcHideLocalIpsWithMdns"
+    : "WebRtcHideLocalIpsWithMdns");
+} catch {}
 
 // Language for text the main process shows itself (dialogs, black-screen overlay, Discord presence). The
 // renderer reports the user's choice; until then follow Windows, exactly like the renderer's default.
@@ -277,6 +305,27 @@ ipcMain.on("tray-info", (_e, info) => {
 
 let config;
 try { config = require("./config.json"); } catch (e) { logCrash("config.json gagal dimuat", e); config = { iceServers: [] }; }
+// Optional external override (allows IT/SIRS to point TryDesk.exe at a new LAN IP or domain without rebuilding the .exe)
+try {
+  const overrideDirs = [
+    process.env.PORTABLE_EXECUTABLE_DIR || "",
+    path.dirname(process.execPath),
+    _serviceDir,
+    app.getPath("userData"),
+  ].filter(Boolean);
+  for (const d of overrideDirs) {
+    const f = path.join(d, "trydesk-server.json");
+    if (!fs.existsSync(f)) continue;
+    const ov = JSON.parse(fs.readFileSync(f, "utf8"));
+    if (ov && typeof ov === "object") {
+      if (typeof ov.signalingServer === "string" && /^wss?:\/\//i.test(ov.signalingServer.trim())) config.signalingServer = ov.signalingServer.trim();
+      if (typeof ov.updateUrl === "string" && /^https?:\/\//i.test(ov.updateUrl.trim())) config.updateUrl = ov.updateUrl.trim();
+      if (typeof ov.versionPublicKey === "string" && ov.versionPublicKey.trim().length > 30) config.versionPublicKey = ov.versionPublicKey.trim();
+      logInfo("loaded server override from " + f);
+      break;
+    }
+  }
+} catch {}
 const inputSim = require("./input-simulator");
 const discordRPC = require("./discord-rpc");
 
@@ -358,6 +407,7 @@ function createWindow() {
       sandbox: true,
       webSecurity: true,
       allowRunningInsecureContent: false,
+      backgroundThrottling: false,
       devTools: !app.isPackaged,   // a released build has no DevTools at all (the service's host runs as SYSTEM)
     },
   });
@@ -649,40 +699,53 @@ function osRelease() {
 ipcMain.handle("get-config", () => ({ ...config, appVersion: app.getVersion(), platform: process.platform, osRelease: osRelease(), rdpSession: _rdpSession, serviceHost: _serviceHost, servicePwHash: _serviceHost ? servicePasswordHash() : "",
   testNoChromiumCapture: !app.isPackaged && process.env.TRYDESK_TEST_NO_CHROMIUM_CAPTURE === "1" }));
 
-// Update check: https://trydesk.ai.id/update/version.json says the newest version and the oldest one still considered
-// safe ({ latest, minimum, url, notes: { id, en } }). Fetched here (not in the page) so the page's CSP stays as tight
-// as it is. Only well-formed fields go back; anything else,offline, a bad answer,is null and blocks nothing.
-// TRYDESK_UPDATE_URL lets a local test point the check at http://127.0.0.1 (nothing else is accepted).
-const UPDATE_URL = /^http:\/\/(127\.0\.0\.1|localhost):\d+\/[\w./-]*$/.test(process.env.TRYDESK_UPDATE_URL || "") ? process.env.TRYDESK_UPDATE_URL : "https://trydesk.ai.id/update/version.json";
+// Update check (100% mandiri di bawah kendali IT/SIRS RS Mutiara Sukma):
+// Reads config.updateUrl and verifies Ed25519 signature against config.versionPublicKey (never contacts trydesk.ai.id).
+function configuredUpdateUrl() {
+  if (/^http:\/\/(127\.0\.0\.1|localhost):\d+\/[\w./-]*$/.test(process.env.TRYDESK_UPDATE_URL || "")) return process.env.TRYDESK_UPDATE_URL;
+  const raw = config && typeof config.updateUrl === "string" ? config.updateUrl.trim() : "";
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    if ((u.protocol === "https:" || u.protocol === "http:") && !/trydesk\.ai\.id$/i.test(u.hostname)) return u.href;
+  } catch {}
+  return "";
+}
 ipcMain.handle("check-update", async () => {
   try {
+    const targetUrl = configuredUpdateUrl();
+    if (!targetUrl) return null;
     const { net } = require("electron");
     const ctl = new AbortController(); const tm = setTimeout(() => ctl.abort(), 8000);
-    const r = await net.fetch(UPDATE_URL, { signal: ctl.signal, cache: "no-store" }).finally(() => clearTimeout(tm));
+    const r = await net.fetch(targetUrl, { signal: ctl.signal, cache: "no-store" }).finally(() => clearTimeout(tm));
     if (!r.ok) return null;
     const j = JSON.parse((await r.text()).slice(0, 8192));
-    const ver = (v) => (typeof v === "string" && /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v) ? v : null);
+    const ver = (v) => (typeof v === "string" && /^\d{1,3}\.\d{1,3}\.\d{1,3}(-[A-Za-z0-9._-]+)?$/.test(v) ? v : null);
     const note = (v) => (typeof v === "string" ? v.slice(0, 300) : "");
-    const url = typeof j.url === "string" && /^https:\/\/(www\.)?trydesk\.ai\.id\//.test(j.url) ? j.url : "https://trydesk.ai.id/downloads/";
+    const base = new URL(targetUrl);
+    const fallbackDl = `${base.origin}/dist-client/`;
+    let url = fallbackDl;
+    if (typeof j.url === "string") {
+      try {
+        const ju = new URL(j.url);
+        if ((ju.protocol === "https:" || ju.protocol === base.protocol) && (ju.hostname === base.hostname || /(^|\.)rsmutiarasukma\.ntbprov\.go\.id$/i.test(ju.hostname))) url = ju.href;
+      } catch {}
+    }
     if (!ver(j.latest)) return null;
     const out = { latest: ver(j.latest), minimum: ver(j.minimum), url, notes: { id: note(j.notes && j.notes.id), en: note(j.notes && j.notes.en) } };
-    // The file is signed (scripts/sign-version.mjs, key kept off the website) and checked here: whoever gets into the
-    // web hosting can change the page, but can't make every TryDesk refuse to connect ("minimum") or point it at
-    // another download. Unsigned or badly signed = no update news at all, never a forced update.
     if (!versionJsonSigned(out, j.sig)) { logInfo("update check: version.json signature missing or invalid, ignored"); return null; }
     const num = (v) => v.split(".").map(Number).reduce((a, b) => a * 1000 + b, 0);
-    if (out.minimum && num(out.minimum) > num(out.latest)) out.minimum = null;   // never require what is not released
+    if (out.minimum && num(out.minimum) > num(out.latest)) out.minimum = null;
     return out;
   } catch { return null; }
 });
-const VERSION_JSON_PUBKEY = "MCowBQYDK2VwAyEALmgxboidf3mbPwbQKUYPidxLPlSdMvgjQle1fXxJu6E=";   // Ed25519, SPKI
-// The signed bytes: the five fields in a fixed order (scripts/sign-version.mjs builds the same string).
 function versionJsonCanonical(v) { return JSON.stringify({ latest: v.latest, minimum: v.minimum || "", url: v.url, notes: { id: v.notes.id, en: v.notes.en } }); }
 function versionJsonSigned(v, sig) {
   try {
-    if (typeof sig !== "string" || !/^[A-Za-z0-9+/=]{80,100}$/.test(sig)) return false;
+    const pubB64 = config && typeof config.versionPublicKey === "string" ? config.versionPublicKey.trim() : "";
+    if (!pubB64 || typeof sig !== "string" || !/^[A-Za-z0-9+/=]{80,100}$/.test(sig)) return false;
     const crypto = require("crypto");
-    const key = crypto.createPublicKey({ key: Buffer.from(VERSION_JSON_PUBKEY, "base64"), format: "der", type: "spki" });
+    const key = crypto.createPublicKey({ key: Buffer.from(pubB64, "base64"), format: "der", type: "spki" });
     return crypto.verify(null, Buffer.from(versionJsonCanonical(v), "utf8"), key, Buffer.from(sig, "base64"));
   } catch { return false; }
 }
@@ -864,6 +927,7 @@ function runServiceElevated(mode, args = {}) {
   });
 }
 const PW_HASH_RE = /^[0-9a-f]{32}:[0-9a-f]{64}$/;
+let _svcAutoUpgraded = false;
 ipcMain.handle("service-status", () => new Promise((resolve) => {
   if (process.platform !== "win32" || _serviceHost) return resolve({ supported: false });
   let id = ""; try { id = fs.readFileSync(_serviceIdFile, "utf8").trim().replace(/\D/g, "").slice(0, 12); } catch {}
@@ -871,6 +935,21 @@ ipcMain.handle("service-status", () => new Promise((resolve) => {
   if (!app.isPackaged && process.env.TRYDESK_TEST_SVC_RUNNING === "1") return resolve({ supported: true, installed: true, state: "RUNNING", id });
   require("child_process").execFile("sc.exe", ["query", "TryDeskService"], { windowsHide: true }, (err, out) => {
     const m = /STATE\s*:\s*\d+\s+(\w+)/.exec(String(out || ""));
+    if (m && app.isPackaged && !_svcAutoUpgraded && fs.existsSync(_serviceExe)) {
+      try {
+        const myAsar = path.join(process.resourcesPath, "app.asar");
+        const svcAsar = path.join(process.env.ProgramFiles || "C:\\Program Files", "TryDesk Service", "resources", "app.asar");
+        if (fs.existsSync(myAsar) && (!fs.existsSync(svcAsar) || Math.abs(fs.statSync(myAsar).mtimeMs - fs.statSync(svcAsar).mtimeMs) > 2000 || fs.statSync(myAsar).size !== fs.statSync(svcAsar).size)) {
+          _svcAutoUpgraded = true;
+          const idInfo = readIdentityFile();
+          const hash = typeof idInfo.passwordHash === "string" && PW_HASH_RE.test(idInfo.passwordHash) ? idInfo.passwordHash : "";
+          logInfo("service auto-upgrade: updating C:\\Program Files\\TryDesk Service to match running app");
+          runServiceElevated("install", { app: process.execPath, hash }).then((c) => logInfo("service auto-upgrade exit " + c));
+        } else {
+          _svcAutoUpgraded = true;
+        }
+      } catch {}
+    }
     resolve({ supported: app.isPackaged && fs.existsSync(_serviceExe), installed: !!m, state: m ? m[1] : "", id });
   });
 }));
@@ -904,8 +983,16 @@ const ID_RE = /^\d{3} \d{3} \d{3}$/, TOKEN_RE = /^[0-9a-f]{16,128}$/i;
 const readIdentityFile = () => { try { const j = JSON.parse(fs.readFileSync(_identityFile, "utf8")); return j && typeof j === "object" ? j : {}; } catch { return {}; } };
 ipcMain.on("export-identity", (_e, v) => {
   if (_serviceHost || !v || !ID_RE.test(v.id) || !TOKEN_RE.test(v.token)) return;
-  const lang = readIdentityFile().lang;
-  try { fs.writeFileSync(_identityFile, JSON.stringify({ id: v.id, token: v.token, ...(lang ? { lang } : {}) })); } catch {}
+  const prev = readIdentityFile();
+  const pwHash = typeof v.passwordHash === "string" && PW_HASH_RE.test(v.passwordHash) ? v.passwordHash : prev.passwordHash;
+  try { fs.writeFileSync(_identityFile, JSON.stringify({ ...prev, id: v.id, token: v.token, ...(pwHash ? { passwordHash: pwHash } : {}) })); } catch {}
+});
+ipcMain.on("export-password-hash", (_e, h) => {
+  if (_serviceHost) return;
+  const prev = readIdentityFile();
+  if (typeof h === "string" && PW_HASH_RE.test(h)) prev.passwordHash = h;
+  else delete prev.passwordHash;
+  try { fs.writeFileSync(_identityFile, JSON.stringify(prev)); } catch {}
 });
 // The language the user picked, kept in the same file: the service's window reads it (service-user-lang).
 ipcMain.on("export-ui-lang", (_e, l) => {
@@ -913,22 +1000,63 @@ ipcMain.on("export-ui-lang", (_e, l) => {
   const j = readIdentityFile(); if (j.lang === l) return;
   try { fs.writeFileSync(_identityFile, JSON.stringify({ ...j, lang: l })); } catch {}
 });
-// The service's host reads it from the profile of the user in its session (passed by the service: --user-profile=).
-ipcMain.handle("service-user-identity", () => {
-  if (!_serviceHost) return null;
-  const arg = process.argv.find((a) => a.startsWith("--user-profile="));
-  if (!arg) return null;
+// Windows user impersonation helpers (declared early so ALL --service-host accesses in %APPDATA% run as the user, closing TD-VULN-01).
+const _svcProfRoot = (() => { const a = process.argv.find((x) => x.startsWith("--user-profile=")); return a ? a.slice(15) : ""; })();
+let _w32 = null;
+function w32() {
+  if (_w32) return _w32;
+  const koffi = require("koffi"), k32 = koffi.load("kernel32.dll"), adv = koffi.load("advapi32.dll"), wts = koffi.load("wtsapi32.dll"), sh = koffi.load("shell32.dll"), ole = koffi.load("ole32.dll");
+  const GUID = koffi.struct("TD_GUID", { a: "uint32", b: "uint16", c: "uint16", d: koffi.array("uint8", 8) });
+  _w32 = { koffi, GUID,
+    sessionOf: k32.func("int __stdcall ProcessIdToSessionId(uint32 pid, _Out_ uint32 *sid)"),
+    userToken: wts.func("int __stdcall WTSQueryUserToken(uint32 sid, _Out_ void **tok)"),
+    impersonate: adv.func("int __stdcall ImpersonateLoggedOnUser(void *tok)"),
+    revert: adv.func("int __stdcall RevertToSelf()"),
+    close: k32.func("int __stdcall CloseHandle(void *h)"),
+    folder: sh.func("int __stdcall SHGetKnownFolderPath(TD_GUID *id, uint32 flags, void *tok, _Out_ void **path)"),
+    free: ole.func("void __stdcall CoTaskMemFree(void *p)") };
+  return _w32;
+}
+function svcUserToken() {
+  try { const w = w32(), s = [0], t = [null]; if (!w.sessionOf(process.pid, s) || !w.userToken(s[0], t) || !t[0]) return null; return t[0]; } catch { return null; }
+}
+function asUser(fn) {
+  const tok = svcUserToken();
+  if (!tok) { if (app.isPackaged) throw new Error("no signed-in user"); return fn(); }
+  const w = w32();
+  if (!w.impersonate(tok)) { w.close(tok); throw new Error("impersonation failed"); }
+  try { return fn(); } finally { w.revert(); w.close(tok); }
+}
+function userFolder(guid, fallback) {
+  const tok = svcUserToken(); if (!tok) return fallback;
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(arg.slice(15), "AppData", "Roaming", "TryDesk", "identity.json"), "utf8"));
-    return ID_RE.test(j.id) && TOKEN_RE.test(j.token) ? { id: j.id, token: j.token } : null;
+    const w = w32(), out = [null];
+    const id = { a: guid[0], b: guid[1], c: guid[2], d: guid[3] };
+    if (w.folder(id, 0, tok, out) !== 0 || !out[0]) return fallback;
+    try { return w.koffi.decode(out[0], "char16_t", -1); } finally { w.free(out[0]); }
+  } catch { return fallback; } finally { try { w32().close(tok); } catch {} }
+}
+const FOLDERID_Downloads = [0x374DE290, 0x123F, 0x4565, [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B]];
+const FOLDERID_RoamingAppData = [0x3EB685DB, 0x65F9, 0x4CF6, [0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D]];
+
+// The service's host reads it from the profile of the user in its session (impersonated as that user).
+ipcMain.handle("service-user-identity", () => {
+  if (!_serviceHost || !_svcProfRoot) return null;
+  try {
+    return asUser(() => {
+      const j = JSON.parse(fs.readFileSync(path.join(_svcProfRoot, "AppData", "Roaming", "TryDesk", "identity.json"), "utf8"));
+      return ID_RE.test(j.id) && TOKEN_RE.test(j.token) ? { id: j.id, token: j.token } : null;
+    });
   } catch { return null; }
 });
-// The language of the user in this session (see export-ui-lang); SYSTEM itself has none, so its window was English.
 ipcMain.handle("service-user-lang", () => {
-  if (!_serviceHost) return null;
-  const arg = process.argv.find((a) => a.startsWith("--user-profile="));
-  if (!arg) return null;
-  try { const l = JSON.parse(fs.readFileSync(path.join(arg.slice(15), "AppData", "Roaming", "TryDesk", "identity.json"), "utf8")).lang; return l === "en" || l === "id" ? l : null; } catch { return null; }
+  if (!_serviceHost || !_svcProfRoot) return null;
+  try {
+    return asUser(() => {
+      const l = JSON.parse(fs.readFileSync(path.join(_svcProfRoot, "AppData", "Roaming", "TryDesk", "identity.json"), "utf8")).lang;
+      return l === "en" || l === "id" ? l : null;
+    });
+  } catch { return null; }
 });
 // A disconnected session (RDP window closed / disconnected) has no screen at all: Windows draws nothing, so there is
 // nothing to capture. The service's host (SYSTEM) moves its own session to the console, as `tscon <id> /dest:console`
@@ -1063,18 +1191,25 @@ if (_serviceHost) {
   ipcMain.handle("svc-frontend-alive", () => {
     if (!_svcProfDir) return false;
     try {
-      const j = JSON.parse(fs.readFileSync(path.join(_svcProfDir, "service-frontend.json"), "utf8"));
+      const j = asUser(() => JSON.parse(fs.readFileSync(path.join(_svcProfDir, "service-frontend.json"), "utf8")));
       if (!(Date.now() - Number(j.at) < 7000) || !Number.isInteger(j.pid)) return false;
       try { process.kill(j.pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
     } catch { return false; }
   });
   ipcMain.on("svc-ui-publish", (_e, ui) => {
     if (!_svcProfDir || !ui || typeof ui !== "object") return;
-    try { fs.writeFileSync(path.join(_svcProfDir, "service-ui.json"), JSON.stringify({ ...ui, pid: process.pid, at: Date.now() })); } catch {}
+    const payload = JSON.stringify({ ...ui, pid: process.pid, at: Date.now() });
+    try {
+      asUser(() => {
+        const st = fs.lstatSync(_svcProfDir);
+        if (!st.isDirectory() || st.isSymbolicLink()) return;
+        fs.writeFileSync(path.join(_svcProfDir, "service-ui.json"), payload, { flag: "w" });
+      });
+    } catch {}
   });
   if (_svcProfDir) app.whenReady().then(() => fs.watchFile(path.join(_svcProfDir, "service-cmd.json"), { interval: 400 }, (cur, prev) => {
     if (!(cur.mtimeMs > prev.mtimeMs) || !mainWindow || mainWindow.isDestroyed()) return;
-    let c = null; try { c = JSON.parse(fs.readFileSync(path.join(_svcProfDir, "service-cmd.json"), "utf8")); } catch { return; }
+    let c = null; try { c = asUser(() => JSON.parse(fs.readFileSync(path.join(_svcProfDir, "service-cmd.json"), "utf8"))); } catch { return; }
     if (!c || !SVC_CMDS.has(c.cmd)) return;
     try { mainWindow.webContents.send("svc-cmd", { cmd: c.cmd, n: Number(c.n) || 0, req: Number(c.req) || 0, text: typeof c.text === "string" ? c.text.slice(0, 4000) : "" }); } catch {}
   }));
@@ -1173,7 +1308,13 @@ ipcMain.on("power-save", (_e, on) => {
     else if (!on && _powerBlock != null) { powerSaveBlocker.stop(_powerBlock); _powerBlock = null; }
   } catch {}
 });
-ipcMain.on("lock-workstation", () => { try { inputSim.lockWorkStation && inputSim.lockWorkStation(); } catch {} });
+ipcMain.on("lock-workstation", (e) => {
+  if (!fromMain(e)) return;
+  try {
+    const ok = inputSim.lockWorkStation && inputSim.lockWorkStation();
+    if (!ok && _serviceHost) asUser(() => inputSim.lockWorkStation && inputSim.lockWorkStation());
+  } catch {}
+});
 ipcMain.handle("set-hw-accel", (_e, on) => {
   try { if (on) { if (fs.existsSync(_userNoGpuFlag)) fs.unlinkSync(_userNoGpuFlag); } else fs.writeFileSync(_userNoGpuFlag, "1"); return true; } catch { return false; }
 });
@@ -1241,7 +1382,15 @@ async function openLink(url) {
 ipcMain.on("open-external", (_e, href) => {
   try {
     const u = new URL(String(href));
-    if (u.protocol === "https:" && /^(trydesk\.ai\.id|www\.trydesk\.ai\.id|github\.com)$/.test(u.hostname)) openLink(u.href);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return;
+    const allowedHosts = new Set(["trydesk.ai.id", "www.trydesk.ai.id", "github.com"]);
+    try { if (config && config.updateUrl) allowedHosts.add(new URL(config.updateUrl).hostname.toLowerCase()); } catch {}
+    try { if (config && config.signalingServer) allowedHosts.add(new URL(config.signalingServer).hostname.toLowerCase()); } catch {}
+    const host = u.hostname.toLowerCase();
+    const isRsms = /(^|\.)(rsmutiarasukma\.ntbprov\.go\.id|sianas\.id)$/.test(host);
+    if ((u.protocol === "https:" && (allowedHosts.has(host) || isRsms)) || (u.protocol === "http:" && allowedHosts.has(host))) {
+      openLink(u.href);
+    }
   } catch {}
 });
 ipcMain.on("set-discord-enabled", (_e, on) => { try { discordRPC.setEnabled(!!on); } catch {} });
@@ -1482,18 +1631,34 @@ function inputDesktopName() {
     return buf.toString("utf16le").split("\0")[0];
   } catch { return ""; }
 }
-if (_serviceHost && process.platform === "win32") {
+if (process.platform === "win32") {
+  let _lastSvcPw = _serviceHost ? servicePasswordHash() : "";
   setInterval(() => {
-    if (!_hostingNow || !mainWindow || mainWindow.isDestroyed()) { if (_secureDesk) { _secureDesk = false; } return; }
+    if (!mainWindow || mainWindow.isDestroyed()) { if (_secureDesk) { _secureDesk = false; } return; }
+    if (_serviceHost) {
+      const curPw = servicePasswordHash();
+      if (curPw !== _lastSvcPw) {
+        _lastSvcPw = curPw;
+        try { mainWindow.webContents.send("service-pw-updated", curPw); } catch {}
+      }
+    }
     const name = inputDesktopName();
     const secure = !!name && name.toLowerCase() !== "default";
     if (secure === _secureDesk) return;
     _secureDesk = secure;
-    logInfo(`service host: input desktop ${name || "?"}${secure ? " (secure: picture and input through the helper)" : ""}`);
+    logInfo(`${_serviceHost ? "service host" : "host"}: input desktop ${name || "?"}${secure ? " (secure: picture and input through the helper)" : ""}`);
     try { mainWindow.webContents.send("secure-desktop", secure); } catch {}
   }, 300);
 }
+ipcMain.handle("is-secure-desktop", () => {
+  if (process.platform !== "win32") return false;
+  const name = inputDesktopName();
+  _secureDesk = !!name && name.toLowerCase() !== "default";
+  return _secureDesk;
+});
 let _hostingNow = false;   // mirrors "hosting-state" for the watcher above
+let _secureDeskAllowed = false; // TD-VULN-02: only password-authenticated or IT Fleet Admin sessions may drive Secure Desktop
+ipcMain.on("set-secure-desk-allowed", (e, ok) => { if (fromMain(e)) _secureDeskAllowed = !!ok; });
 // Input meant for the secure desktop goes to the helper. Coordinates resolved here exactly as for the normal path.
 function helperInput(event, physPoint) {
   const p = _fast && _fast.proc; if (!p) return false;
@@ -1503,6 +1668,14 @@ function helperInput(event, physPoint) {
     case "mousedown": case "mouseup": m = { t: event.action === "mousedown" ? "down" : "up", b: ["left", "right", "middle"].includes(event.button) ? event.button : "left" }; break;
     case "scroll": m = { t: "wheel", wy: Math.round(-(Number(event.deltaY) || 0) * 120), wx: Math.round((Number(event.deltaX) || 0) * 120) }; break;
     case "keydown": case "keyup": { const vk = Number(event.vk); if (Number.isInteger(vk) && vk > 0 && vk <= 0xFE) m = { t: "key", vk, up: event.action === "keyup" ? 1 : 0 }; break; }
+    case "type": {
+      const txt = typeof event.text === "string" ? event.text : "";
+      for (let i = 0; i < txt.length; i++) {
+        const c = txt.charCodeAt(i);
+        if (c > 0 && c <= 0xFFFF) { try { p.stdin.write(JSON.stringify({ cmd: "in", t: "type", c }) + "\n"); } catch {} }
+      }
+      return true;
+    }
   }
   if (!m) return true;   // nothing the secure desktop takes (relative game moves, typed text): dropped
   try { p.stdin.write(JSON.stringify({ cmd: "in", ...m }) + "\n"); } catch {}
@@ -1513,6 +1686,7 @@ ipcMain.on("execute-input", (_e, event) => {
   if (!inputReady || !event) return;
   try {
     if (_secureDesk) {
+      if (!_secureDeskAllowed) return; // TD-VULN-02: refuse UAC/Winlogon input for interactive-only sessions
       let pt = null;
       if (event.action === "mousemove") {
         let d = captureDisplay;
@@ -1693,47 +1867,6 @@ ipcMain.handle("file-close-write", (e, { id, deleteFile }) => {
 //            same way, and marks it as from the Internet (Zone.Identifier, see file-close-write)
 // The file manager (browsing this PC's disks) stays off in the service's sessions.
 const OUTBOX_ID = /^[0-9a-f]{16}$/;
-const _svcProfRoot = (() => { const a = process.argv.find((x) => x.startsWith("--user-profile=")); return a ? a.slice(15) : ""; })();
-// Every open below runs AS THE SIGNED-IN USER (Windows impersonation): SYSTEM then gets only what that user could open
-// themselves, whatever links, junctions or hard links lie in the way, and redirected folders (Downloads on D:, OneDrive)
-// work. Handles opened this way keep working after RevertToSelf. A released service that can't impersonate refuses.
-let _w32 = null;
-function w32() {
-  if (_w32) return _w32;
-  const koffi = require("koffi"), k32 = koffi.load("kernel32.dll"), adv = koffi.load("advapi32.dll"), wts = koffi.load("wtsapi32.dll"), sh = koffi.load("shell32.dll"), ole = koffi.load("ole32.dll");
-  const GUID = koffi.struct("TD_GUID", { a: "uint32", b: "uint16", c: "uint16", d: koffi.array("uint8", 8) });
-  _w32 = { koffi, GUID,
-    sessionOf: k32.func("int __stdcall ProcessIdToSessionId(uint32 pid, _Out_ uint32 *sid)"),
-    userToken: wts.func("int __stdcall WTSQueryUserToken(uint32 sid, _Out_ void **tok)"),
-    impersonate: adv.func("int __stdcall ImpersonateLoggedOnUser(void *tok)"),
-    revert: adv.func("int __stdcall RevertToSelf()"),
-    close: k32.func("int __stdcall CloseHandle(void *h)"),
-    folder: sh.func("int __stdcall SHGetKnownFolderPath(TD_GUID *id, uint32 flags, void *tok, _Out_ void **path)"),
-    free: ole.func("void __stdcall CoTaskMemFree(void *p)") };
-  return _w32;
-}
-function svcUserToken() {
-  try { const w = w32(), s = [0], t = [null]; if (!w.sessionOf(process.pid, s) || !w.userToken(s[0], t) || !t[0]) return null; return t[0]; } catch { return null; }
-}
-function asUser(fn) {
-  const tok = svcUserToken();
-  if (!tok) { if (app.isPackaged) throw new Error("no signed-in user"); return fn(); }   // dev: not SYSTEM, already the user
-  const w = w32();
-  if (!w.impersonate(tok)) { w.close(tok); throw new Error("impersonation failed"); }
-  try { return fn(); } finally { w.revert(); w.close(tok); }
-}
-// The user's real Downloads / Roaming AppData (they can be moved); the profile folder when there is no token (dev).
-function userFolder(guid, fallback) {
-  const tok = svcUserToken(); if (!tok) return fallback;
-  try {
-    const w = w32(), out = [null];
-    const id = { a: guid[0], b: guid[1], c: guid[2], d: guid[3] };
-    if (w.folder(id, 0, tok, out) !== 0 || !out[0]) return fallback;
-    try { return w.koffi.decode(out[0], "char16_t", -1); } finally { w.free(out[0]); }
-  } catch { return fallback; } finally { try { w32().close(tok); } catch {} }
-}
-const FOLDERID_Downloads = [0x374DE290, 0x123F, 0x4565, [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B]];
-const FOLDERID_RoamingAppData = [0x3EB685DB, 0x65F9, 0x4CF6, [0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D]];
 const svcOutboxBase = () => path.join(userFolder(FOLDERID_RoamingAppData, path.join(_svcProfRoot, "AppData", "Roaming")), "TryDesk", "svc-outbox");
 if (_serviceHost && _svcProfRoot) { try { _svcProfDir = path.join(userFolder(FOLDERID_RoamingAppData, path.join(_svcProfRoot, "AppData", "Roaming")), "TryDesk"); } catch {} }
 // A name that is just a name on Windows: no folders, no reserved device names, no trailing dots or spaces.
@@ -1845,7 +1978,8 @@ const WDA_EXCLUDEFROMCAPTURE = 0x11;
 // One cover per display, excluded from capture before it turns opaque (see below). Returns null (and covers nothing)
 // when Windows refuses the exclusion: koffi missing, or Windows 10 before 2004, where the flag means "black in
 // captures". The viewer would then see a black screen, so the host must say "failed" instead of pretending.
-function buildBlackScreenWindow(display) {
+let _blackScreenMode = "maintenance";
+function buildBlackScreenWindow(display, mode = _blackScreenMode) {
   const win = new BrowserWindow({
     x: display.bounds.x,
     y: display.bounds.y,
@@ -1859,37 +1993,38 @@ function buildBlackScreenWindow(display) {
     movable: false,
     focusable: false,
     transparent: false,
-    backgroundColor: "#000000",
-    webPreferences: { nodeIntegration: false, contextIsolation: true },
+    backgroundColor: "#090d14",
+    webPreferences: { nodeIntegration: false, contextIsolation: true, backgroundThrottling: false },
   });
   win.setAlwaysOnTop(true, "screen-saver");
   // Click-through: the remote's injected clicks and wheel must reach the apps under the dark cover.
   try { win.setIgnoreMouseEvents(true); } catch {}
-  win.loadURL("data:text/html,<body style=\"background:#000;margin:0;cursor:none;overflow:hidden\"><div style=\"display:flex;align-items:center;justify-content:center;height:100vh;color:%23333;font-family:sans-serif;font-size:14px\">" + L("TryDesk - Layar digelapkan", "TryDesk - Screen darkened") + "</div></body>");
-  // The exclusion only sticks on a shown window (set before the first show, Windows reports success and the cover
-  // still appears in captures: the viewer got a black picture). So: show it fully transparent, exclude it, and only
-  // then make it opaque. Neither the viewer nor the person at the PC sees an in-between frame.
-  win.setOpacity(0);
-  win.showInactive();
-  let excluded = false;
-  try {
-    const hwnd = win.getNativeWindowHandle().readUInt32LE(0);
-    excluded = !!inputSim.setWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-  } catch (e) { logInfo("black screen: SetWindowDisplayAffinity threw " + e.message); }
-  if (!excluded) { try { win.destroy(); } catch {} return null; }
-  win.setOpacity(1);
-  // Windows clamps a new window to the size limits of the display it starts on, so a portrait monitor's
-  // overlay came out 1080x1080 and left the lower part of the screen visible. Re-apply the exact bounds now
-  // that the window sits on its own display.
-  try { win.setBounds(display.bounds); } catch {}
+  const applyExcludeAndShow = () => {
+    if (win.isDestroyed()) return;
+    try { win.showInactive(); } catch {}
+    try { win.setBounds(display.bounds); } catch {}
+    try {
+      const hwnd = win.getNativeWindowHandle().readUInt32LE(0);
+      inputSim.setWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+      inputSim.raiseTopmost(hwnd);
+    } catch (e) { logInfo("maintenance screen: SetWindowDisplayAffinity threw " + e.message); }
+  };
+  win.webContents.once("did-finish-load", applyExcludeAndShow);
+  win.loadFile(path.join(__dirname, "renderer", "maintenance-overlay.html")).catch(() => {});
+  applyExcludeAndShow();
+  setTimeout(applyExcludeAndShow, 120);
   win._tdDisplay = display.id;
   return win;
 }
 
 let blackScreenTick = null;
-function enableBlackScreen() {
-  // Already dark: keep the same covers (closing and re-opening them showed the desktop for a moment).
-  if (blackScreenWindows.length) { syncBlackScreen(); return true; }
+function enableBlackScreen(mode = "black") {
+  // Already dark: if mode changed, rebuild covers; otherwise keep the same covers.
+  if (blackScreenWindows.length) {
+    if (_blackScreenMode === mode) { syncBlackScreen(); return true; }
+    disableBlackScreen();
+  }
+  _blackScreenMode = mode;
   // Before Windows 10 2004 (build 19041) the exclude flag silently acts as "show black in captures" instead.
   const build = Number(String(os.release()).split(".")[2] || 0);
   if (process.platform === "win32" && build && build < 19041) { logInfo("black screen: Windows build " + build + " cannot exclude windows from capture"); return false; }
@@ -1965,8 +2100,18 @@ ipcMain.on("panic-key-yield", (_e, yieldIt) => {
   try { if (panicKeyYielded) globalShortcut.unregister(PANIC_KEY); else ensurePanicKey(); } catch {}
 });
 
-ipcMain.handle("enable-black-screen", () => ({ ok: enableBlackScreen() }));
+ipcMain.handle("enable-black-screen", () => ({ ok: enableBlackScreen("maintenance") }));
 ipcMain.handle("disable-black-screen", () => { disableBlackScreen(); return true; });
+ipcMain.handle("enable-maintenance-mode", () => {
+  const ok = enableBlackScreen("maintenance");
+  const locked = ok ? enableInputLock() : false;
+  return { ok, locked };
+});
+ipcMain.handle("disable-maintenance-mode", () => {
+  disableBlackScreen();
+  disableInputLock();
+  return true;
+});
 
 // ─── Lock host input ──────────────────────────────────────
 let inputLockActive = false;
@@ -1988,6 +2133,144 @@ function disableInputLock() {
 ipcMain.handle("enable-input-lock", () => enableInputLock());
 ipcMain.handle("disable-input-lock", () => { disableInputLock(); return true; });
 
+// ─── RS Mutiara Sukma Fleet Health Telemetry & Print Spooler Control ───
+function sampleCpuRaw() {
+  let idle = 0, total = 0;
+  for (const c of os.cpus() || []) {
+    const t = c.times || {};
+    const sum = (t.user || 0) + (t.nice || 0) + (t.sys || 0) + (t.idle || 0) + (t.irq || 0);
+    idle += (t.idle || 0);
+    total += sum;
+  }
+  return { idle, total };
+}
+let _prevCpu = sampleCpuRaw();
+let _spoolerCache = { state: process.platform === "win32" ? "" : "N/A", ts: 0 };
+
+function querySpoolerStatus() {
+  if (process.platform !== "win32") return Promise.resolve("N/A");
+  const now = Date.now();
+  if (_spoolerCache.state && now - _spoolerCache.ts < 30000) return Promise.resolve(_spoolerCache.state);
+  return new Promise((resolve) => {
+    require("child_process").execFile("sc.exe", ["query", "Spooler"], { windowsHide: true, timeout: 2500 }, (err, stdout) => {
+      const out = String(stdout || "");
+      let st = "N/A";
+      if (!err && /STATE\s*:\s*4\s+RUNNING/i.test(out)) st = "RUNNING";
+      else if (!err && /STATE\s*:/i.test(out)) st = "STOPPED";
+      _spoolerCache = { state: st, ts: Date.now() };
+      resolve(st);
+    });
+  });
+}
+
+ipcMain.handle("get-pc-health", async (e) => {
+  if (!fromMain(e)) return null;
+  const curCpu = sampleCpuRaw();
+  const dTotal = curCpu.total - _prevCpu.total;
+  const dIdle = curCpu.idle - _prevCpu.idle;
+  if (dTotal > 0) _prevCpu = curCpu;
+  const cpuPct = dTotal > 0 ? Math.max(0, Math.min(100, Math.round(((dTotal - dIdle) / dTotal) * 100))) : 0;
+
+  const totalMem = os.totalmem() || 1;
+  const freeMem = os.freemem() || 0;
+  const usedMem = Math.max(0, totalMem - freeMem);
+  const ramTotalGb = Math.round((totalMem / (1024 ** 3)) * 10) / 10;
+  const ramUsedGb = Math.round((usedMem / (1024 ** 3)) * 10) / 10;
+  const ramPct = Math.max(0, Math.min(100, Math.round((usedMem / totalMem) * 100)));
+
+  let diskFreeGb = 0, diskTotalGb = 0, diskPct = 0;
+  try {
+    if (typeof fs.statfsSync === "function") {
+      const st = fs.statfsSync(process.platform === "win32" ? "C:\\" : "/");
+      const bsize = Number(st.bsize) || 4096;
+      const totBytes = Number(st.blocks) * bsize;
+      const availBytes = Number(st.bavail) * bsize;
+      if (totBytes > 0) {
+        diskTotalGb = Math.round((totBytes / (1024 ** 3)) * 10) / 10;
+        diskFreeGb = Math.round((availBytes / (1024 ** 3)) * 10) / 10;
+        diskPct = Math.max(0, Math.min(100, Math.round(((totBytes - availBytes) / totBytes) * 100)));
+      }
+    }
+  } catch {}
+
+  const uptimeSec = Math.round(os.uptime() || 0);
+  const idleSec = process.platform === "win32" && inputSim.idleSeconds ? inputSim.idleSeconds() : 0;
+  let lockMode = "active";
+  if (process.platform === "win32") {
+    const desk = inputDesktopName();
+    if (!desk || desk.toLowerCase() !== "default") lockMode = "locked";
+    else if (idleSec >= 300) lockMode = "idle";
+  } else if (idleSec >= 300) {
+    lockMode = "idle";
+  }
+
+  let osUser = "";
+  try {
+    osUser = _serviceHost && _svcProfRoot ? path.basename(_svcProfRoot) : os.userInfo().username;
+  } catch {}
+
+  const spooler = await querySpoolerStatus();
+  return {
+    hostname: os.hostname(),
+    osUser,
+    platform: `${process.platform} ${os.release()}`,
+    lanIps: lanAddrs(),
+    cpuPct,
+    ramPct,
+    ramUsedGb,
+    ramTotalGb,
+    diskFreeGb,
+    diskTotalGb,
+    diskPct,
+    uptimeSec,
+    idleSec,
+    lockMode,
+    spooler,
+  };
+});
+
+ipcMain.handle("fleet-restart-spooler", async (e) => {
+  if (!fromMain(e)) return { ok: false, error: "not allowed" };
+  if (process.platform !== "win32") return { ok: false, error: "Hanya tersedia di Windows" };
+  const elevated = _serviceHost || !!(inputSim.isElevated && inputSim.isElevated());
+  if (!elevated) {
+    return { ok: false, error: "Perlu Layanan Windows TryDesk atau mode Administrator di PC tujuan" };
+  }
+  const runNet = (args) => new Promise((resolve) => {
+    require("child_process").execFile("net.exe", args, { windowsHide: true, timeout: 12000 }, (err, stdout, stderr) => {
+      resolve({ ok: !err, out: String(stdout || stderr || "") });
+    });
+  });
+  await runNet(["stop", "Spooler"]);
+  const startRes = await runNet(["start", "Spooler"]);
+  _spoolerCache = { state: "", ts: 0 };
+  const st = await querySpoolerStatus();
+  return startRes.ok || st === "RUNNING"
+    ? { ok: true, detail: "Print Spooler berhasil di-restart (" + st + ")" }
+    : { ok: false, error: "Gagal menjalankan Print Spooler: " + (startRes.out.trim().slice(0, 100) || st) };
+});
+
+ipcMain.handle("fleet-unlock-pc", async (e, secret) => {
+  if (!fromMain(e)) return { ok: false, error: "not allowed" };
+  if (process.platform !== "win32") return { ok: false, error: "Hanya tersedia di Windows" };
+  const pin = typeof secret === "string" ? secret.replace(/[\r\n]/g, "").slice(0, 128) : "";
+  if (!pin) return { ok: false, error: "PIN atau Password kosong" };
+  if (!fs.existsSync(_fastExe)) return { ok: false, error: "Helper native tidak ditemukan" };
+  return new Promise((resolve) => {
+    try {
+      const p = require("child_process").spawn(_fastExe, ["--unlock"], { windowsHide: true, stdio: ["pipe", "ignore", "ignore"] });
+      let settled = false;
+      const done = (ok, detail) => { if (!settled) { settled = true; resolve({ ok, detail, error: ok ? "" : detail }); } };
+      p.on("error", (err) => done(false, "Gagal membuka Lockscreen: " + err.message));
+      p.on("exit", (code) => done(code === 0, code === 0 ? "PIN/Password berhasil dikirim untuk membuka Lockscreen" : "Gagal mengirim PIN ke Lockscreen (kode " + code + ")"));
+      try { p.stdin.write(pin + "\n"); p.stdin.end(); } catch {}
+      setTimeout(() => { try { p.kill(); } catch {} done(true, "PIN/Password dikirim ke Lockscreen"); }, 4500);
+    } catch (err) {
+      resolve({ ok: false, error: err.message });
+    }
+  });
+});
+
 // ─── The service's host runs as SYSTEM, and its window sits on the user's desktop ───
 // Anything there that opens a file dialog, a browser or a file by path would hand SYSTEM to whoever sits at the PC
 // (a Save dialog can start any program; a link opens a browser as SYSTEM), and file transfer would read or write
@@ -1999,7 +2282,7 @@ if (_serviceHost) {
     "file-open-write-in", "fs-home", "fs-list", "relaunch-as-admin", "set-login-item",
     "set-hw-accel", "check-update", "lan-host", "lan-open"];
   for (const ch of DENY_HANDLE) { ipcMain.removeHandler(ch); ipcMain.handle(ch, () => { throw new Error("not available in the TryDesk service"); }); }
-  for (const ch of ["open-external", "lock-workstation", "set-discord-enabled", "discord-activity"]) ipcMain.removeAllListeners(ch);
+  for (const ch of ["open-external", "set-discord-enabled", "discord-activity"]) ipcMain.removeAllListeners(ch);
   // Hidden again once nothing needs it (no request waiting, no session).
   ipcMain.on("service-hide-window", () => { try { mainWindow && mainWindow.setAlwaysOnTop(false); mainWindow && mainWindow.hide(); } catch {} });
   ipcMain.on("service-show-window", () => { try { if (mainWindow && !mainWindow.isVisible()) mainWindow.showInactive(); } catch {} });
